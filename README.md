@@ -11,11 +11,10 @@
 - **`main.py`**: Network-isolated sandbox entrypoint (`python3.13 -P -s /bot/main.py`) that validates `PREDICTED.json` and copies it byte-identically to `/output/PREDICTED.json`.
 - **`bot/config.py`**: Verified crypto instrument universe (`BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `AAVE`, `NEAR`, `HYPE`, `ZEC` spot + Hyperliquid perps, plus `PAXG-USD` spot gold stabilizer) and MPPM(gamma=10) risk limits.
 - **`bot/feeds.py`**: Cross-exchange public market data aggregator combining Kraken spot quotes, Coinbase spot sanity checks, Binance Futures funding/basis + 1h OHLCV warm-start, Bybit linear funding/basis, and OKX swap funding rates.
-- **`bot/strategy.py`**: Three-sleeve portfolio engine designed for low daily variance and positive excess return:
-  1. **Sticky Delta-Neutral Funding Carry** (`spot long + perp short`), admitted strictly on 3-venue positive funding consensus with exit hysteresis to minimize turnover cost.
-  2. **Beta-Neutral 24h Cross-Sectional Mean-Reversion RV** (perp long oversold vs perp short overextended) triggered only during wide dispersion and calm intraday conditions.
-  3. **Defensive Spot Gold Stabilizer (`PAXG-USD`)** during high-volatility crypto selloffs.
-  - **Daily MPPM(γ=10) Risk Controller**: intraday profit-lock scaling, drawdown throttle/flatten, hard peak-DD brake, `<= 18%` equity single-order clamp (below the 25% venue rule), and `<= 0.62x` total perp gross leverage cap (vs 5x max).
+- **`bot/strategy.py`**: Perp-only dollar-neutral portfolio engine calibrated to live `predicted.gg` taker fees (4.50 bps Hyperliquid perps vs 10.00 bps Kraken spot):
+  1. **Inverse-Vol Cross-Sectional Funding-Spread Perp Basket**: long the 3 lowest 3-venue-consensus-funding perps vs short the 3 highest-funding perps (zero net dollar beta, rank-hysteresis 36h rebalance, capturing hourly funding differentials and crowded-positioning mean reversion without 10 bps spot drag or spot `volume_cap` partial fills).
+  2. **Opportunistic 24h Mean-Reversion Overlay**: tiny zero-beta perp pair opened only when vol-normalized 24h dispersion >= 2.6 sigma.
+  - **Daily MPPM(γ=10) Risk Controller**: intraday profit-lock scaling, drawdown throttle/flatten, hard peak-DD brake, `<= 15%` equity single-order clamp (below the 25% venue rule), and `<= 0.40x` total perp gross leverage cap (vs 5x max).
 - **`bot/predicted_client.py`**: Hardened REST client enforcing `asset_class: "crypto"`, verified symbol allowlist, strict `mf1.<commit8>.<n>` order tags, decimal rounding to venue increments, and idempotent retry handling.
 - **`bot/runner.py`**: Live execution daemon with atomic state persistence (`seq`, UTC day open equity, peak equity, hourly `funding_total` / `fees_total` telemetry) and graceful shutdown.
 - **`bot/bind.py`**: Deterministic bind-by-receipt generator writing `PREDICTED.json`.

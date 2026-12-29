@@ -1,14 +1,19 @@
-"""Solstice MPPM(gamma=10) multi-sleeve crypto portfolio engine (pure stdlib math).
+"""Solstice MPPM(gamma=10) perp-only funding-spread & mean-reversion engine (stdlib).
 
-Sleeves:
-1. Sticky delta-neutral funding carry: long XXX-USD spot + short XXX-PERP.HYPERLIQUID
-   selected strictly by 3-venue funding consensus (Binance, Bybit, OKX).
-2. Beta-neutral cross-sectional 24h mean-reversion RV: long oversold perp vs short
-   overextended perp only when cross-sectional dispersion is wide and daily risk is calm.
-3. Defensive spot gold stabilizer (PAXG-USD) during high-volatility crypto selloffs.
+Empirical fee measurement on predicted.gg (/v1/fills) showed:
+- HYPERLIQUID perpetuals: 4.50 bps/leg taker fee, deep liquidity, zero spot volume_cap issues
+- KRAKEN spot coins:      10.00 bps/leg taker fee and tight per-minute volume_cap
 
-Daily UTC profit-lock and drawdown throttles shape the return distribution specifically
-for MPPM(gamma=10), which penalizes left-tail losses exponentially via (1+r)^(-9).
+Accordingly, v2 executes strictly on dollar-neutral HYPERLIQUID perpetual baskets:
+1. Primary Sleeve (Inverse-Vol Cross-Sectional Funding-Spread RV):
+   Long the k lowest 3-venue-consensus-funding perps vs short the k highest-funding perps
+   (inverse-volatility weighted, zero net dollar beta, rank-hysteresis 36h rebalance).
+   Captures both hourly funding differentials and crowded-positioning mean reversion.
+2. Secondary Sleeve (Opportunistic 24h Mean-Reversion Overlay):
+   Tiny zero-beta perp pair opened only when vol-normalized 24h dispersion >= 2.6 sigma.
+
+Daily UTC profit-lock and drawdown throttles shape returns for MPPM(gamma=10)'s convex
+left-tail penalty ((1 + r)^-9).
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 
-from bot.config import GOLD_SPOT_SYMBOL, PAIRED_BASES, StrategyConfig, perp_symbol, spot_symbol
+from bot.config import PAIRED_BASES, StrategyConfig, perp_symbol
 from bot.feeds import AssetMarketData, MarketSnapshot
 
 
@@ -31,7 +36,7 @@ def compute_mppm(daily_returns: list[float], rf_daily: float = 0.00001, gamma: f
     return (365.0 / one_minus_g) * math.log(g_sum / len(daily_returns))
 
 
-def realized_daily_vol(closes_1h: list[float], lookback: int = 96) -> float:
+def realized_daily_vol(closes_1h: list[float], lookback: int = 72) -> float:
     """Annualize hourly log-return standard deviation to daily units."""
     tail = closes_1h[-(lookback + 1) :] if len(closes_1h) > lookback + 1 else closes_1h
     if len(tail) < 12:
@@ -45,7 +50,7 @@ def realized_daily_vol(closes_1h: list[float], lookback: int = 96) -> float:
         return 0.035
     mean = sum(rets) / len(rets)
     var = sum((r - mean) ** 2 for r in rets) / len(rets)
-    return max(0.008, math.sqrt(var) * math.sqrt(24.0))
+    return max(0.015, math.sqrt(var) * math.sqrt(24.0))
 
 
 def return_over_bars(closes_1h: list[float], bars: int) -> float:
@@ -56,20 +61,21 @@ def return_over_bars(closes_1h: list[float], bars: int) -> float:
 
 @dataclass
 class PortfolioMemory:
-    active_carry: dict[str, float] = field(default_factory=dict)  # base -> matched USD notional
-    active_rv: dict[str, float] = field(default_factory=dict)     # base -> signed USD notional (perp)
-    rv_entered_at: float = 0.0
-    last_carry_eval_ts: float = 0.0
-    last_rv_eval_ts: float = 0.0
-    funding_ema: dict[str, float] = field(default_factory=dict)   # base -> smoothed annualized funding
+    active_funding_longs: list[str] = field(default_factory=list)
+    active_funding_shorts: list[str] = field(default_factory=list)
+    active_mr: dict[str, float] = field(default_factory=dict)  # base -> signed USD notional (perp)
+    mr_entered_at: float = 0.0
+    last_funding_eval_ts: float = 0.0
+    last_mr_eval_ts: float = 0.0
+    funding_ema: dict[str, float] = field(default_factory=dict)  # base -> smoothed annualized funding
 
 
 @dataclass(frozen=True)
 class TargetDecision:
-    targets_usd: dict[str, float]       # symbol -> target signed USD notional
-    carry_pairs: dict[str, float]       # base -> matched carry USD notional
-    rv_positions: dict[str, float]      # base -> signed perp RV USD notional
-    gold_usd: float
+    targets_usd: dict[str, float]        # symbol -> target signed USD notional
+    funding_longs: list[str]
+    funding_shorts: list[str]
+    mr_positions: dict[str, float]
     risk_scale: float
     regime: str
     day_return: float
@@ -89,27 +95,6 @@ def update_funding_ema(memory: PortfolioMemory, snapshot: MarketSnapshot, alpha:
             memory.funding_ema[base] = (1.0 - alpha) * prev + alpha * cur
 
 
-def _carry_score(
-    data: AssetMarketData,
-    smoothed_ann: float,
-    cfg: StrategyConfig,
-    fee_bps_per_leg: float | None = None,
-) -> tuple[float, float, float]:
-    """Return (net_score_ann, median_ann, min_venue_ann).
-
-    Round-trip crossing of a quoted bid-ask spread costs two half-spreads (= 1.0 * spread_bps),
-    plus 4 leg executions (spot entry/exit + perp entry/exit) at fee_bps_per_leg, amortized over
-    the 7-day race horizon.
-    """
-    med = smoothed_ann if math.isfinite(smoothed_ann) else data.funding_median_ann
-    min_v = data.funding_min_ann
-    fee_bps = cfg.estimated_fee_bps_per_leg if fee_bps_per_leg is None else max(0.0, min(15.0, fee_bps_per_leg))
-    adverse_basis_frac = max(0.0, -data.basis_bps) / 10_000.0
-    rt_cost_frac = (data.spot_spread_bps + fee_bps * 4.0) / 10_000.0
-    ann_drag = (adverse_basis_frac + rt_cost_frac) * (365.0 / 7.0)
-    return med - ann_drag, med, min_v
-
-
 def compute_risk_scale(day_return: float, peak_drawdown: float, cfg: StrategyConfig) -> tuple[float, str]:
     """Shape risk budget specifically for MPPM(gamma=10) asymmetric left-tail penalty."""
     if peak_drawdown <= cfg.peak_dd_brake:
@@ -119,10 +104,53 @@ def compute_risk_scale(day_return: float, peak_drawdown: float, cfg: StrategyCon
     if day_return <= cfg.day_dd_throttle:
         return 0.50, "day_dd_throttle"
     if day_return >= cfg.day_profit_lock_2:
-        return 0.25, "profit_lock_tight"
+        return 0.30, "profit_lock_tight"
     if day_return >= cfg.day_profit_lock_1:
-        return 0.50, "profit_lock"
+        return 0.55, "profit_lock"
     return 1.0, "normal"
+
+
+def _select_with_hysteresis(
+    ranked_asc: list[str],
+    prev_longs: list[str],
+    prev_shorts: list[str],
+    k: int,
+    buffer: int,
+) -> tuple[list[str], list[str]]:
+    """Keep held legs inside rank buffer to avoid unnecessary 4.5 bps flips on tied funding."""
+    rank_idx = {b: i for i, b in enumerate(ranked_asc)}
+    n = len(ranked_asc)
+    keep_long_cut = min(n, k + buffer)
+    keep_short_cut = max(0, n - k - buffer)
+
+    longs: list[str] = [b for b in prev_longs if b in rank_idx and rank_idx[b] < keep_long_cut][:k]
+    for b in ranked_asc:
+        if len(longs) >= k:
+            break
+        if b not in longs:
+            longs.append(b)
+
+    shorts: list[str] = [
+        b for b in prev_shorts if b in rank_idx and rank_idx[b] >= keep_short_cut and b not in longs
+    ][:k]
+    for b in reversed(ranked_asc):
+        if len(shorts) >= k:
+            break
+        if b not in shorts and b not in longs:
+            shorts.append(b)
+
+    return longs, shorts
+
+
+def _inverse_vol_weights(bases: list[str], vols: dict[str, float], side_gross: float) -> dict[str, float]:
+    if not bases or side_gross <= 0.0:
+        return {}
+    inv = [1.0 / max(0.015, vols.get(b, 0.035)) for b in bases]
+    total = sum(inv)
+    if total <= 0.0:
+        eq_w = side_gross / len(bases)
+        return {b: eq_w for b in bases}
+    return {b: side_gross * (w / total) for b, w in zip(bases, inv)}
 
 
 def compute_targets(
@@ -133,17 +161,19 @@ def compute_targets(
     snapshot: MarketSnapshot,
     memory: PortfolioMemory,
     cfg: StrategyConfig = StrategyConfig(),
-    force_carry_eval: bool = False,
-    force_rv_eval: bool = False,
+    force_funding_eval: bool = False,
+    force_mr_eval: bool = False,
     fee_bps_per_leg: float | None = None,
 ) -> TargetDecision:
-    """Compute desired symbol-level USD exposures across all three Solstice sleeves."""
+    """Compute dollar-neutral perpetual target exposures across both Solstice v2 sleeves."""
     update_funding_ema(memory, snapshot)
     day_ret = (equity - day_open_equity) / day_open_equity if day_open_equity > 0.0 else 0.0
     peak_dd = (equity - peak_equity) / peak_equity if peak_equity > 0.0 else 0.0
     risk_scale, regime = compute_risk_scale(day_ret, peak_dd, cfg)
 
-    # Filter healthy assets with tight cross-exchange quote agreement.
+    eff_fee_bps = cfg.estimated_fee_bps_per_leg if fee_bps_per_leg is None else max(0.0, min(15.0, fee_bps_per_leg))
+    diagnostics: dict[str, float] = {"fee_bps_est": round(eff_fee_bps, 2)}
+
     healthy: dict[str, AssetMarketData] = {
         b: d
         for b, d in snapshot.assets.items()
@@ -153,177 +183,135 @@ def compute_targets(
         and len(d.funding_venues) >= 2
     }
 
-    # --- Sleeve 1: Sticky Delta-Neutral Cross-Venue Funding Carry ---
-    carry_due = force_carry_eval or not memory.active_carry or (now_ts - memory.last_carry_eval_ts) >= cfg.carry_rebalance_sec
-    new_carry: dict[str, float] = dict(memory.active_carry)
-    eff_fee_bps = cfg.estimated_fee_bps_per_leg if fee_bps_per_leg is None else max(0.0, min(15.0, fee_bps_per_leg))
-    diagnostics: dict[str, float] = {"fee_bps_est": round(eff_fee_bps, 2)}
-    if carry_due and healthy:
-        memory.last_carry_eval_ts = now_ts
-        scored: list[tuple[float, str, float, float]] = []
-        for base, data in healthy.items():
-            net_s, med_s, min_v = _carry_score(
-                data,
-                memory.funding_ema.get(base, data.funding_median_ann),
-                cfg,
-                fee_bps_per_leg=eff_fee_bps,
-            )
-            diagnostics[f"carry_net_{base}"] = round(net_s, 4)
-            scored.append((net_s, base, med_s, min_v))
+    vols: dict[str, float] = {b: realized_daily_vol(d.closes_1h, lookback=72) for b, d in healthy.items()}
+    funding_longs = list(memory.active_funding_longs)
+    funding_shorts = list(memory.active_funding_shorts)
+    new_mr: dict[str, float] = dict(memory.active_mr)
 
-        # Apply exit hysteresis to existing positions to suppress fee churn.
-        for base in list(new_carry.keys()):
-            if base not in healthy:
-                continue
-            net_s, med_s, min_v = _carry_score(
-                healthy[base],
-                memory.funding_ema.get(base, healthy[base].funding_median_ann),
-                cfg,
-                fee_bps_per_leg=eff_fee_bps,
-            )
-            if med_s < cfg.carry_exit_min_ann or min_v < cfg.carry_exit_min_venue_ann:
-                del new_carry[base]
-
-        # Cap carry footprint during severe peak drawdown brake.
-        max_pairs = 2 if peak_dd <= cfg.peak_dd_brake else cfg.carry_max_pairs
-        while len(new_carry) > max_pairs:
-            weakest = min(new_carry.keys(), key=lambda b: memory.funding_ema.get(b, 0.0))
-            del new_carry[weakest]
-
-        # Fill open slots with highest consensus carry pairs passing every gate.
-        scored.sort(key=lambda row: row[0], reverse=True)
-        pair_notional = min(equity * cfg.carry_pair_frac, equity * cfg.max_single_order_frac)
-        for net_s, base, med_s, min_v in scored:
-            if len(new_carry) >= max_pairs:
-                break
-            if base in new_carry:
-                continue
-            data = healthy[base]
-            if (
-                med_s >= cfg.carry_entry_min_ann
-                and min_v >= cfg.carry_entry_min_venue_ann
-                and net_s >= cfg.carry_entry_min_net_ann
-                and data.basis_bps >= -cfg.carry_max_adverse_basis_bps
-            ):
-                new_carry[base] = pair_notional
-
-        # Enforce total matched carry gross cap.
-        max_carry_total = equity * cfg.carry_max_gross_pair_frac
-        cur_carry_total = sum(new_carry.values())
-        if cur_carry_total > max_carry_total and cur_carry_total > 0.0:
-            shrink = max_carry_total / cur_carry_total
-            new_carry = {b: v * shrink for b, v in new_carry.items()}
-
-    # --- Sleeve 2: Beta-Neutral 24h Cross-Sectional Mean-Reversion RV ---
-    new_rv: dict[str, float] = dict(memory.active_rv)
-    rv_due = (
-        force_rv_eval
-        or (now_ts - memory.last_rv_eval_ts) >= cfg.rv_rebalance_sec
-        or risk_scale <= 0.0
-    )
+    # Hard risk flatten: exit everything into cash until next UTC day or peak recovery.
     if risk_scale <= 0.0:
-        new_rv.clear()
-        memory.rv_entered_at = 0.0
-        memory.last_rv_eval_ts = now_ts
-    elif rv_due and len(healthy) >= 5:
-        memory.last_rv_eval_ts = now_ts
+        funding_longs.clear()
+        funding_shorts.clear()
+        new_mr.clear()
+        memory.mr_entered_at = 0.0
+        memory.active_funding_longs = funding_longs
+        memory.active_funding_shorts = funding_shorts
+        memory.active_mr = new_mr
+        return TargetDecision(
+            targets_usd={},
+            funding_longs=[],
+            funding_shorts=[],
+            mr_positions={},
+            risk_scale=risk_scale,
+            regime=regime,
+            day_return=day_ret,
+            peak_drawdown=peak_dd,
+            diagnostics=diagnostics,
+        )
+
+    # --- Sleeve 1: Inverse-Vol Cross-Sectional Funding-Spread Perp Basket ---
+    funding_due = (
+        force_funding_eval
+        or not (funding_longs and funding_shorts)
+        or (now_ts - memory.last_funding_eval_ts) >= cfg.funding_rv_rebalance_sec
+    )
+    if funding_due and len(healthy) >= cfg.funding_rv_k * 2:
+        memory.last_funding_eval_ts = now_ts
+        ranked_asc = sorted(
+            healthy.keys(),
+            key=lambda b: (memory.funding_ema.get(b, healthy[b].funding_median_ann), -healthy[b].basis_bps),
+        )
+        cand_longs, cand_shorts = _select_with_hysteresis(
+            ranked_asc,
+            funding_longs,
+            funding_shorts,
+            cfg.funding_rv_k,
+            cfg.funding_rv_rank_buffer,
+        )
+        avg_long_f = sum(memory.funding_ema.get(b, 0.0) for b in cand_longs) / len(cand_longs)
+        avg_short_f = sum(memory.funding_ema.get(b, 0.0) for b in cand_shorts) / len(cand_shorts)
+        spread_ann = avg_short_f - avg_long_f
+        diagnostics["fund_spread_ann"] = round(spread_ann, 4)
+        diagnostics["fund_long_ann"] = round(avg_long_f, 4)
+        diagnostics["fund_short_ann"] = round(avg_short_f, 4)
+        if spread_ann >= cfg.funding_min_spread_ann or (funding_longs and funding_shorts):
+            funding_longs = cand_longs
+            funding_shorts = cand_shorts
+
+    # --- Sleeve 2: Opportunistic Wide-Dispersion 24h Mean-Reversion Overlay ---
+    mr_due = force_mr_eval or (now_ts - memory.last_mr_eval_ts) >= cfg.mr_rebalance_sec
+    if mr_due and len(healthy) >= 6:
+        memory.last_mr_eval_ts = now_ts
         z_scores: dict[str, float] = {}
-        vols: dict[str, float] = {}
         for base, data in healthy.items():
             if len(data.closes_1h) < 30:
                 continue
-            vol_d = realized_daily_vol(data.closes_1h, lookback=96)
+            vd = vols.get(base, 0.035)
             r24 = return_over_bars(data.closes_1h, 24)
-            z24 = r24 / vol_d if vol_d > 0.0 else 0.0
-            # Light funding awareness: lean short toward higher positive funding, long toward lower.
-            fund_adj = max(-0.25, min(0.25, data.funding_median_ann * 2.0))
+            z24 = r24 / vd if vd > 0.0 else 0.0
+            fund_adj = max(-0.20, min(0.20, memory.funding_ema.get(base, data.funding_median_ann) * 2.0))
             z_scores[base] = z24 + fund_adj
-            vols[base] = vol_d
 
-        if len(z_scores) >= 5:
-            ranked = sorted(z_scores.keys(), key=lambda b: z_scores[b])
-            low_b, high_b = ranked[0], ranked[-1]
-            spread_z = z_scores[high_b] - z_scores[low_b]
-            diagnostics["rv_spread_z"] = round(spread_z, 3)
+        if len(z_scores) >= 6:
+            ranked_z = sorted(z_scores.keys(), key=lambda b: z_scores[b])
+            lo_b, hi_b = ranked_z[0], ranked_z[-1]
+            disp_z = z_scores[hi_b] - z_scores[lo_b]
+            diagnostics["mr_spread_z"] = round(disp_z, 3)
 
-            if new_rv:
-                held_longs = [b for b, v in new_rv.items() if v > 0.0]
-                held_shorts = [b for b, v in new_rv.items() if v < 0.0]
-                age_sec = now_ts - memory.rv_entered_at if memory.rv_entered_at > 0.0 else 0.0
-                if held_longs and held_shorts and held_longs[0] in z_scores and held_shorts[0] in z_scores:
-                    cur_spread = z_scores[held_shorts[0]] - z_scores[held_longs[0]]
-                    if cur_spread < cfg.rv_exit_spread_z or age_sec >= cfg.rv_max_hold_sec:
-                        new_rv.clear()
-                        memory.rv_entered_at = 0.0
+            if new_mr:
+                held_l = [b for b, v in new_mr.items() if v > 0.0]
+                held_s = [b for b, v in new_mr.items() if v < 0.0]
+                age_sec = now_ts - memory.mr_entered_at if memory.mr_entered_at > 0.0 else 0.0
+                if held_l and held_s and held_l[0] in z_scores and held_s[0] in z_scores:
+                    cur_spread = z_scores[held_s[0]] - z_scores[held_l[0]]
+                    if cur_spread < cfg.mr_exit_spread_z or age_sec >= cfg.mr_max_hold_sec:
+                        new_mr.clear()
+                        memory.mr_entered_at = 0.0
                     else:
-                        leg = equity * cfg.rv_leg_frac * risk_scale
-                        new_rv = {held_longs[0]: leg, held_shorts[0]: -leg}
-                elif age_sec >= cfg.rv_max_hold_sec:
-                    new_rv.clear()
-                    memory.rv_entered_at = 0.0
+                        leg = equity * cfg.mr_leg_frac * risk_scale
+                        new_mr = {held_l[0]: leg, held_s[0]: -leg}
+                elif age_sec >= cfg.mr_max_hold_sec:
+                    new_mr.clear()
+                    memory.mr_entered_at = 0.0
 
-            if not new_rv and spread_z >= cfg.rv_min_dispersion_z and risk_scale >= 0.50:
-                leg = equity * cfg.rv_leg_frac * risk_scale
-                new_rv = {low_b: leg, high_b: -leg}
-                memory.rv_entered_at = now_ts
+            if not new_mr and disp_z >= cfg.mr_min_dispersion_z and risk_scale >= 0.50:
+                leg = equity * cfg.mr_leg_frac * risk_scale
+                new_mr = {lo_b: leg, hi_b: -leg}
+                memory.mr_entered_at = now_ts
 
-    # --- Sleeve 3: Defensive Gold Spot Stabilizer (PAXG-USD) ---
-    gold_usd = 0.0
-    btc_data = healthy.get("BTC")
-    if btc_data and snapshot.paxg_mid > 0.0 and len(btc_data.closes_1h) >= 30 and risk_scale >= 0.0:
-        btc_vol = realized_daily_vol(btc_data.closes_1h, lookback=72)
-        btc_r24 = return_over_bars(btc_data.closes_1h, 24)
-        paxg_r24 = return_over_bars(snapshot.paxg_closes_1h, 24) if len(snapshot.paxg_closes_1h) >= 26 else 0.0
-        diagnostics["btc_vol_d"] = round(btc_vol, 4)
-        diagnostics["btc_r24"] = round(btc_r24, 4)
-        if (btc_vol >= cfg.stress_vol_threshold or btc_r24 <= cfg.stress_ret24_threshold) and paxg_r24 >= -0.004:
-            gold_usd = equity * cfg.gold_hedge_frac
-
-    # Combine sleeves into symbol-level target USD notionals.
+    # Combine both perp-only sleeves into symbol-level USD targets.
     targets: dict[str, float] = {}
-    for base, notional in new_carry.items():
-        if notional > 0.0:
-            s_sym = spot_symbol(base)
-            p_sym = perp_symbol(base)
-            targets[s_sym] = targets.get(s_sym, 0.0) + notional
-            targets[p_sym] = targets.get(p_sym, 0.0) - notional
+    side_gross = equity * cfg.funding_rv_leg_frac * cfg.funding_rv_k * risk_scale
+    for base, amt in _inverse_vol_weights(funding_longs, vols, side_gross).items():
+        p_sym = perp_symbol(base)
+        targets[p_sym] = targets.get(p_sym, 0.0) + amt
+    for base, amt in _inverse_vol_weights(funding_shorts, vols, side_gross).items():
+        p_sym = perp_symbol(base)
+        targets[p_sym] = targets.get(p_sym, 0.0) - amt
 
-    for base, signed_notional in new_rv.items():
-        if abs(signed_notional) > 0.0:
-            p_sym = perp_symbol(base)
-            targets[p_sym] = targets.get(p_sym, 0.0) + signed_notional
+    for base, signed_amt in new_mr.items():
+        p_sym = perp_symbol(base)
+        targets[p_sym] = targets.get(p_sym, 0.0) + signed_amt
 
-    if gold_usd > 0.0:
-        targets[GOLD_SPOT_SYMBOL] = gold_usd
-
-    # Enforce hard gross exposure caps (spot & perp) so leverage never approaches liquidation.
-    perp_syms = [s for s in targets if s.endswith("-PERP.HYPERLIQUID")]
-    perp_gross = sum(abs(targets[s]) for s in perp_syms)
+    # Enforce hard perp gross leverage cap (<= 0.40x vs 5x venue limit).
+    perp_gross = sum(abs(v) for v in targets.values())
     max_perp_gross = equity * cfg.max_perp_gross_frac
     if perp_gross > max_perp_gross and perp_gross > 0.0:
         factor = max_perp_gross / perp_gross
-        for s in perp_syms:
-            targets[s] *= factor
+        targets = {s: v * factor for s, v in targets.items()}
 
-    spot_syms = [s for s in targets if s.endswith("-USD")]
-    spot_gross = sum(max(0.0, targets[s]) for s in spot_syms)
-    max_spot_gross = equity * cfg.max_spot_gross_frac
-    if spot_gross > max_spot_gross and spot_gross > 0.0:
-        factor = max_spot_gross / spot_gross
-        for s in spot_syms:
-            targets[s] *= factor
-
-    # Drop near-zero dust targets.
+    # Drop dust targets; any legacy spot holdings automatically map to $0 and close cleanly.
     targets = {s: v for s, v in targets.items() if abs(v) >= equity * cfg.min_trade_frac}
 
-    memory.active_carry = new_carry
-    memory.active_rv = new_rv
+    memory.active_funding_longs = funding_longs
+    memory.active_funding_shorts = funding_shorts
+    memory.active_mr = new_mr
 
     return TargetDecision(
         targets_usd=targets,
-        carry_pairs=new_carry,
-        rv_positions=new_rv,
-        gold_usd=gold_usd,
+        funding_longs=funding_longs,
+        funding_shorts=funding_shorts,
+        mr_positions=new_mr,
         risk_scale=risk_scale,
         regime=regime,
         day_return=day_ret,

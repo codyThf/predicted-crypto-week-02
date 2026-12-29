@@ -176,24 +176,16 @@ def _load_bind_handle() -> str:
         return ""
 
 
-def _check_leg_imbalances(
-    carry_pairs: dict[str, float],
+def _check_net_delta(
     positions: dict[str, tuple[float, str, float]],
     snapshot: MarketSnapshot,
     equity: float,
-) -> list[str]:
-    warnings: list[str] = []
-    for base in sorted(carry_pairs):
-        s_sym = f"{base}-USD"
-        p_sym = f"{base}-PERP.HYPERLIQUID"
-        s_qty = positions.get(s_sym, (0.0, "0", 0.0))[0]
-        p_qty = positions.get(p_sym, (0.0, "0", 0.0))[0]
-        s_px = _reference_price(s_sym, snapshot)
-        p_px = _reference_price(p_sym, snapshot)
-        net_usd = s_qty * s_px + p_qty * p_px
-        if abs(net_usd) > equity * 0.025:
-            warnings.append(f"{base}: net=${net_usd:+,.0f}")
-    return warnings
+) -> float:
+    net_usd = 0.0
+    for sym, (qty_signed, _, pos_px) in positions.items():
+        px = _reference_price(sym, snapshot) or pos_px
+        net_usd += qty_signed * px
+    return net_usd / equity if equity > 0.0 else 0.0
 
 
 def run_cycle(
@@ -217,7 +209,7 @@ def run_cycle(
     fees_total = float(account.get("fees_total") or 0.0)
     funding_total = float(account.get("funding_total") or 0.0)
     cum_notional = float(persisted.get("cum_filled_notional") or 0.0)
-    fee_bps_est = calibrate_fee_bps(fees_total, cum_notional, cfg.estimated_fee_bps_per_leg)
+    fee_bps_est = calibrate_fee_bps(fees_total, cum_notional, cfg.perp_fee_bps_per_leg)
 
     # Track UTC day rollover and peak equity for MPPM(gamma=10) risk control.
     today = _utc_day()
@@ -259,8 +251,8 @@ def run_cycle(
         snapshot=snapshot,
         memory=memory,
         cfg=cfg,
-        force_carry_eval=force_eval,
-        force_rv_eval=force_eval,
+        force_funding_eval=force_eval,
+        force_mr_eval=force_eval,
         fee_bps_per_leg=fee_bps_est,
     )
 
@@ -276,16 +268,16 @@ def run_cycle(
         now_ts=now_ts,
     )
 
-    imbalances = _check_leg_imbalances(decision.carry_pairs, positions, snapshot, equity)
-    rv_z = decision.diagnostics.get("rv_spread_z")
+    net_beta_pct = _check_net_delta(positions, snapshot, equity) * 100.0
+    fund_sp = decision.diagnostics.get("fund_spread_ann")
+    mr_z = decision.diagnostics.get("mr_spread_z")
     print(
         f"[{_utc_now()}] eq=${equity:,.2f} day={decision.day_return*100:+.3f}% dd={decision.peak_drawdown*100:+.3f}% "
-        f"fees=${fees_total:.2f} ({fee_bps_est:.1f}bps) fund=${funding_total:+.2f} regime={decision.regime} "
-        f"carry={sorted(decision.carry_pairs.keys())} rv={decision.rv_positions} rv_z={rv_z} planned={len(planned)}",
+        f"fees=${fees_total:.2f} ({fee_bps_est:.1f}bps) fund=${funding_total:+.2f} net={net_beta_pct:+.1f}% "
+        f"regime={decision.regime} L={decision.funding_longs} S={decision.funding_shorts} "
+        f"f_sp={fund_sp} mr={decision.mr_positions} mr_z={mr_z} planned={len(planned)}",
         flush=True,
     )
-    if imbalances:
-        print(f"  [LEG-CHECK] imbalance detected: {', '.join(imbalances)}", file=sys.stderr, flush=True)
 
     seq = max(int(persisted.get("seq") or 0), int(now_ts))
     for sym, side, abs_usd, body in planned:
@@ -348,11 +340,12 @@ def _restore_memory(persisted: dict[str, Any]) -> PortfolioMemory:
     if not isinstance(raw, dict):
         return PortfolioMemory()
     return PortfolioMemory(
-        active_carry={str(k): float(v) for k, v in (raw.get("active_carry") or {}).items()},
-        active_rv={str(k): float(v) for k, v in (raw.get("active_rv") or {}).items()},
-        rv_entered_at=float(raw.get("rv_entered_at") or 0.0),
-        last_carry_eval_ts=float(raw.get("last_carry_eval_ts") or 0.0),
-        last_rv_eval_ts=float(raw.get("last_rv_eval_ts") or 0.0),
+        active_funding_longs=[str(b) for b in (raw.get("active_funding_longs") or [])],
+        active_funding_shorts=[str(b) for b in (raw.get("active_funding_shorts") or [])],
+        active_mr={str(k): float(v) for k, v in (raw.get("active_mr") or {}).items()},
+        mr_entered_at=float(raw.get("mr_entered_at") or 0.0),
+        last_funding_eval_ts=float(raw.get("last_funding_eval_ts") or 0.0),
+        last_mr_eval_ts=float(raw.get("last_mr_eval_ts") or 0.0),
         funding_ema={str(k): float(v) for k, v in (raw.get("funding_ema") or {}).items()},
     )
 

@@ -58,48 +58,41 @@ class InstrumentSpec:
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # Sleeve 1: Sticky delta-neutral cross-venue funding carry (long spot + short perp).
-    # Diversified across up to 6 matched pairs at 8% equity per leg to minimize volume_cap risk
-    # and naturally achieve >= 10 clean crypto fills early in the window.
-    carry_max_pairs: int = 6
-    carry_pair_frac: float = 0.08
-    carry_max_gross_pair_frac: float = 0.48
-    carry_entry_min_ann: float = 0.045
-    carry_entry_min_venue_ann: float = 0.0
-    carry_entry_min_net_ann: float = 0.020
-    carry_exit_min_ann: float = -0.005
-    carry_exit_min_venue_ann: float = -0.06
-    carry_rebalance_sec: int = 2 * 3600
-    carry_max_adverse_basis_bps: float = 25.0
+    # Measured live taker fees on predicted.gg (from /v1/fills).
+    perp_fee_bps_per_leg: float = 4.5
+    spot_fee_bps_per_leg: float = 10.0
 
-    # Sleeve 2: Beta-neutral cross-sectional 24h mean-reversion RV (perp only).
-    rv_leg_frac: float = 0.030
-    rv_min_dispersion_z: float = 2.2
-    rv_exit_spread_z: float = 0.6
-    rv_rebalance_sec: int = 2 * 3600
-    rv_max_hold_sec: int = 48 * 3600
+    # Primary Sleeve: Perp-only inverse-vol cross-sectional funding-spread RV.
+    # Avoids 10 bps Kraken spot fees and spot volume_cap partial fills; executes
+    # exclusively on deep HYPERLIQUID perpetuals (4.5 bps/leg) with zero net beta.
+    funding_rv_k: int = 3
+    funding_rv_leg_frac: float = 0.045       # 3 * 4.5% = 13.5% long, 13.5% short (0.27x gross)
+    funding_rv_rebalance_sec: int = 36 * 3600
+    funding_rv_rank_buffer: int = 1          # Keep held leg if within k + buffer to suppress churn.
+    funding_min_spread_ann: float = 0.020    # Require >= 2% ann consensus spread between short & long baskets.
 
-    # Sleeve 3: Defensive gold stabilizer (PAXG-USD) during crypto stress regimes.
-    gold_hedge_frac: float = 0.06
-    stress_vol_threshold: float = 0.052
-    stress_ret24_threshold: float = -0.025
+    # Secondary Sleeve: Opportunistic wide-dispersion 24h mean-reversion overlay (perp only).
+    mr_leg_frac: float = 0.020
+    mr_min_dispersion_z: float = 2.6
+    mr_exit_spread_z: float = 0.5
+    mr_rebalance_sec: int = 4 * 3600
+    mr_max_hold_sec: int = 48 * 3600
 
     # Hard risk and MPPM(gamma=10) optimal daily volatility/drawdown guards.
-    max_single_order_frac: float = 0.18  # Safely below venue 0.25 cap.
-    max_perp_gross_frac: float = 0.62    # Effective perp leverage <= 0.62x vs 5x max.
-    max_spot_gross_frac: float = 0.60
+    max_single_order_frac: float = 0.15      # Safely below venue 0.25 cap.
+    max_perp_gross_frac: float = 0.40        # Effective perp leverage <= 0.40x vs 5x max.
     max_quote_divergence_bps: float = 65.0
-    min_trade_frac: float = 0.010        # Suppress micro-dust churn.
-    rebal_deadband_frac: float = 0.012
+    min_trade_frac: float = 0.010            # Suppress micro-dust churn.
+    rebal_deadband_frac: float = 0.015
 
     # Daily profit-lock and drawdown throttles (convex penalty under gamma=10).
     day_profit_lock_1: float = 0.0040
     day_profit_lock_2: float = 0.0080
-    day_dd_throttle: float = -0.0025
-    day_dd_flatten: float = -0.0050
+    day_dd_throttle: float = -0.0030
+    day_dd_flatten: float = -0.0055
     peak_dd_brake: float = -0.0150
 
     # Execution pacing and cooldowns.
     poll_interval_sec: int = 120
     symbol_cooldown_sec: int = 1800
-    estimated_fee_bps_per_leg: float = 2.0
+    estimated_fee_bps_per_leg: float = 4.5
